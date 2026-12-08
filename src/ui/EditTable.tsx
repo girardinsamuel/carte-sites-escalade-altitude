@@ -1,5 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { Sector } from "../data/types";
+import type { Sector, SiteKind } from "../data/types";
+import { KIND_SHORT } from "../data/labels";
+import { createSite, deleteSite, fetchCustomSites, reverseCommune, type NewSite } from "../data/customSites";
 import { assignRegions, REGIONS } from "../data/regions";
 import { CitySearch } from "./CitySearch";
 import {
@@ -123,7 +125,11 @@ function IntroDialog({ onContinue, firstTime }: { onContinue: () => void; firstT
           <li>
             <strong className="text-white">éditer par lot</strong> : après une recherche, appliquez
             une valeur à tous les résultats affichés (ou aux lignes cochées) avec les boutons en
-            haut de la liste.
+            haut de la liste ;
+          </li>
+          <li>
+            <strong className="text-white">ajouter un site</strong> absent de la liste avec le
+            bouton « + Ajouter un site » (nom, altitude, position, puis les mêmes informations).
           </li>
         </ul>
         <p className="mt-3">
@@ -175,6 +181,396 @@ function AuthorDialog({ initial, onSave }: { initial: string; onSave: (name: str
         >
           Commencer
         </button>
+      </form>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+
+const KINDS: SiteKind[] = ["climbing", "rock", "via_ferrata", "mountain"];
+/** Existing sites closer than this to the new one are listed (possible duplicates). */
+const NEAR_DUP_KM = 2;
+/** Massif suggested from the nearest site that has one, within this distance. */
+const NEAR_MASSIF_KM = 15;
+
+const formInput =
+  "h-10 w-full min-w-0 rounded-lg border border-white/15 bg-white/5 px-3 text-base text-white placeholder:text-white/30 focus:border-sky-400 focus:outline-none md:text-sm";
+const formSelect = `${formInput} cursor-pointer [&>option]:bg-slate-900`;
+
+/** "45.123, 6.456" (also separated by ";" or spaces, decimal commas accepted with ";"). */
+function parseLatLon(v: string): { lat: number; lon: number } | null {
+  const m = v.trim().match(/^(-?\d+(?:[.,]\d+)?)\s*[,;\s]\s*(-?\d+(?:[.,]\d+)?)$/);
+  if (!m) return null;
+  const lat = Number(m[1].replace(",", "."));
+  const lon = Number(m[2].replace(",", "."));
+  return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
+}
+const fmtLatLon = (lat: number, lon: number) => `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+
+type EntryFields = Partial<Record<EntryField, string | null>>;
+const NO_FIELDS: Record<EntryField, string> = {
+  routes: "",
+  rating: "",
+  classement: "",
+  gestion: "",
+  equipeurs: "",
+  frequentation: "",
+  interet: "",
+};
+
+function FormField({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+  return (
+    <label className="block min-w-0">
+      <span className="mb-1 block text-xs font-medium text-white/70">
+        {label}
+        {hint && <span className="font-normal text-white/40"> · {hint}</span>}
+      </span>
+      {children}
+    </label>
+  );
+}
+
+/** Form to add a site missing from camptocamp (shared, like the entries). */
+function AddSiteDialog({
+  sites,
+  massifs,
+  onCancel,
+  onSubmit,
+}: {
+  /** Existing sites (duplicate check, massif suggestion). */
+  sites: Sector[];
+  massifs: string[];
+  onCancel: () => void;
+  /** Resolves to an error message, or null once the site is saved. */
+  onSubmit: (site: NewSite, fields: EntryFields) => Promise<string | null>;
+}) {
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<SiteKind>("climbing");
+  const [elevation, setElevation] = useState("");
+  const [coords, setCoords] = useState("");
+  const [approx, setApprox] = useState(false);
+  const [massif, setMassif] = useState("");
+  const [commune, setCommune] = useState("");
+  const [dep, setDep] = useState("");
+  const [fields, setFields] = useState(NO_FIELDS);
+  const [locating, setLocating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  // Fields typed by hand are not overwritten by the automatic suggestions.
+  const touched = useRef({ massif: false, commune: false });
+
+  const pos = parseLatLon(coords);
+  const setField = (f: EntryField) => (e: { target: { value: string } }) =>
+    setFields((o) => ({ ...o, [f]: e.target.value }));
+
+  // Commune / department (France) and massif suggested from the position.
+  useEffect(() => {
+    if (!pos) return;
+    const ac = new AbortController();
+    const t = setTimeout(() => {
+      reverseCommune(pos.lat, pos.lon, ac.signal)
+        .then((r) => {
+          setDep(r?.dep ?? "");
+          if (r && !touched.current.commune) setCommune(r.commune);
+        })
+        .catch(() => {});
+      if (!touched.current.massif) {
+        let best: Sector | undefined;
+        let bestD = NEAR_MASSIF_KM;
+        for (const s of sites) {
+          if (!s.massif) continue;
+          const d = distKm(pos.lat, pos.lon, s.lat, s.lon);
+          if (d < bestD) {
+            bestD = d;
+            best = s;
+          }
+        }
+        setMassif(best?.massif ?? "");
+      }
+    }, 400);
+    return () => {
+      clearTimeout(t);
+      ac.abort();
+    };
+  }, [pos?.lat, pos?.lon]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const nearby = useMemo(() => {
+    if (!pos) return [];
+    return sites
+      .map((s) => ({ s, d: distKm(pos.lat, pos.lon, s.lat, s.lon) }))
+      .filter((x) => x.d <= NEAR_DUP_KM)
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 5);
+  }, [pos?.lat, pos?.lon, sites]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const locate = () => {
+    if (!navigator.geolocation) {
+      setError("Géolocalisation non disponible : saisissez les coordonnées ou une commune");
+      return;
+    }
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (p) => {
+        setLocating(false);
+        setApprox(false);
+        setError(null);
+        setCoords(fmtLatLon(p.coords.latitude, p.coords.longitude));
+        if (p.coords.altitude != null && !elevation) setElevation(String(Math.round(p.coords.altitude)));
+      },
+      () => {
+        setLocating(false);
+        setError("Position introuvable : saisissez les coordonnées ou choisissez une commune");
+      },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 },
+    );
+  };
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const alt = Number(elevation);
+    if (!name.trim()) return setError("Indiquez le nom du site");
+    if (!elevation || alt <= MIN_ALTITUDE)
+      return setError(`La saisie ne concerne que les sites au-dessus de ${MIN_ALTITUDE} m`);
+    if (!pos) return setError("Indiquez la position : ma position, une commune ou des coordonnées GPS");
+    setError(null);
+    setSaving(true);
+    const filled: EntryFields = {};
+    for (const [k, v] of Object.entries(fields)) if (v.trim()) filled[k as EntryField] = v.trim();
+    const err = await onSubmit(
+      {
+        name: name.trim(),
+        kind,
+        elevation: Math.round(alt),
+        lat: pos.lat,
+        lon: pos.lon,
+        massif: massif.trim() || undefined,
+        commune: commune.trim() || undefined,
+        dep: dep.trim() || undefined,
+      },
+      filled,
+    );
+    setSaving(false);
+    if (err) setError(err);
+  };
+
+  const levelSelect = (f: EntryField, options: readonly string[]) => (
+    <select value={fields[f]} onChange={setField(f)} className={formSelect}>
+      <option value="">—</option>
+      {options.map((o) => (
+        <option key={o}>{o}</option>
+      ))}
+    </select>
+  );
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-2 sm:p-4">
+      <form
+        role="dialog"
+        aria-labelledby="add-title"
+        onSubmit={submit}
+        className="max-h-[calc(100dvh-1rem)] w-full max-w-2xl overflow-y-auto rounded-xl bg-slate-900 p-4 text-white shadow-2xl ring-1 ring-white/10 sm:p-5"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 id="add-title" className="text-base font-semibold">
+              Ajouter un site
+            </h2>
+            <p className="mt-0.5 text-xs text-white/55">
+              Pour un site ou secteur absent de la liste (au-dessus de {MIN_ALTITUDE} m). Il sera
+              visible par toute l'équipe et dans l'export tableur.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            aria-label="Fermer"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/5 hover:bg-white/10"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <FormField label="Nom du site *">
+              <input
+                autoFocus
+                value={name}
+                maxLength={120}
+                onChange={(e) => setName(e.target.value)}
+                className={formInput}
+              />
+            </FormField>
+          </div>
+          <FormField label="Type">
+            <select value={kind} onChange={(e) => setKind(e.target.value as SiteKind)} className={formSelect}>
+              {KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {KIND_SHORT[k]}
+                </option>
+              ))}
+            </select>
+          </FormField>
+          <FormField label="Altitude (m) *" hint={`> ${MIN_ALTITUDE} m`}>
+            <input
+              value={elevation}
+              inputMode="numeric"
+              maxLength={4}
+              onChange={(e) => setElevation(e.target.value.replace(/\D/g, ""))}
+              placeholder="ex. 2100"
+              className={formInput}
+            />
+          </FormField>
+        </div>
+
+        <div className="mt-4 rounded-lg bg-white/[0.03] p-3 ring-1 ring-white/10">
+          <div className="mb-2 text-xs font-medium text-white/70">Position *</div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={locate}
+              disabled={locating}
+              className="flex h-10 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+            >
+              📍 {locating ? "Localisation…" : "Ma position"}
+            </button>
+            <span className="text-xs text-white/40">ou commune</span>
+            <div className="min-w-[11rem] flex-1">
+              <CitySearch
+                onSelect={(p) => {
+                  setApprox(true);
+                  setError(null);
+                  setCoords(fmtLatLon(p.center[1], p.center[0]));
+                  if (!touched.current.commune) setCommune(p.name);
+                }}
+              />
+            </div>
+          </div>
+          <div className="mt-2">
+            <FormField label="Coordonnées GPS" hint="latitude, longitude">
+              <input
+                value={coords}
+                onChange={(e) => {
+                  setApprox(false);
+                  setCoords(e.target.value);
+                }}
+                placeholder="ex. 45.12345, 6.54321"
+                className={`${formInput} ${coords && !pos ? "border-rose-400" : ""}`}
+              />
+            </FormField>
+            {approx && pos && (
+              <p className="mt-1 text-[11px] text-amber-300/80">
+                Centre de la commune : précisez les coordonnées si vous les connaissez.
+              </p>
+            )}
+            {pos && (
+              <a
+                href={`https://www.openstreetmap.org/?mlat=${pos.lat}&mlon=${pos.lon}#map=15/${pos.lat}/${pos.lon}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-1 inline-block text-[11px] text-sky-300 hover:underline"
+              >
+                Vérifier sur une carte ↗
+              </a>
+            )}
+          </div>
+          {nearby.length > 0 && (
+            <div className="mt-2 rounded-md bg-amber-500/10 px-2.5 py-2 text-xs text-amber-100 ring-1 ring-amber-400/25">
+              Déjà dans la liste à moins de {NEAR_DUP_KM} km : vérifiez que ce n'est pas le même site.
+              <ul className="mt-1 list-disc pl-4">
+                {nearby.map(({ s, d }) => (
+                  <li key={s.id}>
+                    {s.name} ({Math.round(s.elevation)} m, à{" "}
+                    {d < 1 ? `${Math.round(d * 1000)} m` : `${d.toFixed(1)} km`})
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+
+        <div className="mt-4 grid gap-3 sm:grid-cols-[2fr_2fr_1fr]">
+          <FormField label="Massif" hint="proposé d'après la position">
+            <input
+              value={massif}
+              list="add-site-massifs"
+              onChange={(e) => {
+                touched.current.massif = true;
+                setMassif(e.target.value);
+              }}
+              className={formInput}
+            />
+            <datalist id="add-site-massifs">
+              {massifs.map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+          </FormField>
+          <FormField label="Commune">
+            <input
+              value={commune}
+              onChange={(e) => {
+                touched.current.commune = true;
+                setCommune(e.target.value);
+              }}
+              className={formInput}
+            />
+          </FormField>
+          <FormField label="Dép.">
+            <input value={dep} maxLength={3} onChange={(e) => setDep(e.target.value)} className={formInput} />
+          </FormField>
+        </div>
+
+        <div className="mt-5 text-xs font-medium uppercase tracking-wide text-white/45">
+          Informations · facultatif, modifiables ensuite dans le tableau
+        </div>
+        <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <FormField label="Nb voies">
+            <input value={fields.routes} inputMode="numeric" onChange={setField("routes")} className={formInput} />
+          </FormField>
+          <FormField label="Difficultés">
+            <input value={fields.rating} onChange={setField("rating")} placeholder="ex. 5a–7b" className={formInput} />
+          </FormField>
+          <div className="col-span-2">
+            <FormField label="Classement">{levelSelect("classement", CLASSEMENTS)}</FormField>
+          </div>
+          <div className="col-span-2">
+            <FormField label="Gestion">
+              <input value={fields.gestion} onChange={setField("gestion")} className={formInput} />
+            </FormField>
+          </div>
+          <div className="col-span-2">
+            <FormField label="Équipeurs">
+              <input value={fields.equipeurs} onChange={setField("equipeurs")} className={formInput} />
+            </FormField>
+          </div>
+          <div className="col-span-2">
+            <FormField label="Fréquentation guides">{levelSelect("frequentation", LEVELS)}</FormField>
+          </div>
+          <div className="col-span-2">
+            <FormField label="Intérêt pour DE">{levelSelect("interet", LEVELS)}</FormField>
+          </div>
+        </div>
+
+        {error && <p className="mt-4 rounded-md bg-rose-950/60 px-3 py-2 text-sm text-rose-200">{error}</p>}
+
+        <div className="mt-5 flex gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="h-11 flex-1 rounded-lg bg-white/5 text-sm font-medium text-white/80 ring-1 ring-white/15 hover:bg-white/10"
+          >
+            Annuler
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="h-11 flex-[2] rounded-lg bg-emerald-600 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+          >
+            {saving ? "Enregistrement…" : "Ajouter le site"}
+          </button>
+        </div>
       </form>
     </div>
   );
@@ -348,9 +744,49 @@ interface RowProps {
   top: number;
   onToggle: (id: number) => void;
   onSave: (id: number, field: EntryField, v: string | null) => void;
+  onDelete: (s: Sector) => void;
 }
 
-const Row = memo(function Row({ sector: s, entry, checked, regionName, top, onToggle, onSave }: RowProps) {
+/** Site name: link to camptocamp, or plain text with a badge for sites added by hand. */
+function SiteName({ s, onDelete, big }: { s: Sector; onDelete: (s: Sector) => void; big?: boolean }) {
+  const cls = big ? "text-sm font-semibold text-white" : "font-medium text-white";
+  if (!s.addedBy)
+    return (
+      <a
+        href={s.url}
+        target="_blank"
+        rel="noopener noreferrer"
+        title={s.name}
+        className={`block truncate ${cls} hover:text-sky-300`}
+      >
+        {s.name}
+      </a>
+    );
+  return (
+    <div className="flex min-w-0 items-center gap-1">
+      <span className={`truncate ${cls}`} title={`${s.name} — ajouté par ${s.addedBy}`}>
+        {s.name}
+      </span>
+      <span
+        title={`Ajouté par ${s.addedBy}`}
+        className="shrink-0 rounded bg-emerald-500/20 px-1 text-[9px] font-semibold uppercase text-emerald-200"
+      >
+        ajouté
+      </span>
+      <button
+        type="button"
+        onClick={() => onDelete(s)}
+        title="Supprimer ce site ajouté"
+        aria-label={`Supprimer ${s.name}`}
+        className={`shrink-0 rounded text-white/35 hover:bg-rose-500/20 hover:text-rose-200 ${big ? "px-2 py-1 text-sm" : "px-1 text-[11px]"}`}
+      >
+        🗑
+      </button>
+    </div>
+  );
+}
+
+const Row = memo(function Row({ sector: s, entry, checked, regionName, top, onToggle, onSave, onDelete }: RowProps) {
   const save = (f: EntryField) => (v: string | null) => onSave(s.id, f, v);
   return (
     <div
@@ -367,15 +803,7 @@ const Row = memo(function Row({ sector: s, entry, checked, regionName, top, onTo
         className="h-4 w-4 accent-sky-500"
       />
       <div className="min-w-0">
-        <a
-          href={s.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          title={s.name}
-          className="block truncate font-medium text-white hover:text-sky-300"
-        >
-          {s.name}
-        </a>
+        <SiteName s={s} onDelete={onDelete} />
         {regionName && <div className="truncate text-[10px] text-white/40">{regionName}</div>}
       </div>
       <span className="truncate text-white/60" title={s.massif}>
@@ -416,7 +844,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 }
 
 /** Affichage mobile : un site par carte, champs en deux colonnes. */
-const Card = memo(function Card({ sector: s, entry, checked, regionName, top, onToggle, onSave }: RowProps) {
+const Card = memo(function Card({ sector: s, entry, checked, regionName, top, onToggle, onSave, onDelete }: RowProps) {
   const save = (f: EntryField) => (v: string | null) => onSave(s.id, f, v);
   return (
     <div
@@ -434,14 +862,7 @@ const Card = memo(function Card({ sector: s, entry, checked, regionName, top, on
           className="mt-0.5 h-5 w-5 shrink-0 accent-sky-500"
         />
         <div className="min-w-0 flex-1">
-          <a
-            href={s.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="block truncate text-sm font-semibold text-white"
-          >
-            {s.name}
-          </a>
+          <SiteName s={s} onDelete={onDelete} big />
           <div className="truncate text-xs text-white/50">
             {Math.round(s.elevation)} m · {s.massif ?? "—"}
             {regionName ? ` · ${regionName}` : ""}
@@ -493,6 +914,8 @@ export function EditTable({ sectors, allSectors, onClose }: Props) {
   // Première ouverture sur cet appareil : explications, puis prénom.
   const [showIntro, setShowIntro] = useState(() => !readAuthor());
   const [entries, setEntries] = useState<Map<number, Entry>>(new Map());
+  const [customSites, setCustomSites] = useState<Sector[]>([]);
+  const [adding, setAdding] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [status, setStatus] = useState<{ kind: "ok" | "error" | "saving"; text: string } | null>(null);
   const [tab, setTab] = useState<string>(REGIONS[0].id);
@@ -556,6 +979,9 @@ export function EditTable({ sectors, allSectors, onClose }: Props) {
       .catch((e: unknown) =>
         setLoadError(`Saisies indisponibles (${e instanceof Error ? e.message : e}).`),
       );
+    fetchCustomSites()
+      .then(setCustomSites)
+      .catch(() => {}); // already reported by the entries request if the API is down
   }, []);
   useEffect(() => {
     reload();
@@ -567,7 +993,16 @@ export function EditTable({ sectors, allSectors, onClose }: Props) {
     };
   }, [reload]);
 
-  const high = useMemo(() => sectors.filter((s) => s.elevation > MIN_ALTITUDE), [sectors]);
+  // Sites added by hand are shown whatever the map filters.
+  const high = useMemo(
+    () => [...sectors, ...customSites].filter((s) => s.elevation > MIN_ALTITUDE),
+    [sectors, customSites],
+  );
+  const massifs = useMemo(
+    () => [...new Set(allSectors.flatMap((s) => (s.massif ? [s.massif] : [])))].sort(collator.compare),
+    [allSectors],
+  );
+  const knownSites = useMemo(() => [...allSectors, ...customSites], [allSectors, customSites]);
   const regionOf = useMemo(() => assignRegions(high, allSectors), [high, allSectors]);
   const byRegion = useMemo(() => {
     const m = new Map<string, Sector[]>(REGIONS.map((r) => [r.id, []]));
@@ -709,6 +1144,50 @@ export function EditTable({ sectors, allSectors, onClose }: Props) {
     [persist],
   );
 
+  const addSite = async (site: NewSite, fields: Partial<Record<EntryField, string | null>>) => {
+    if (!author) {
+      setAskAuthor(true);
+      return "Indiquez d'abord votre prénom";
+    }
+    let created: Sector;
+    try {
+      created = await createSite(author, site);
+    } catch (e) {
+      return `Échec : ${e instanceof Error ? e.message : e}`;
+    }
+    setCustomSites((l) => [...l, created]);
+    if (Object.keys(fields).length) await persist([created.id], fields);
+    setAdding(false);
+    // Show the new row: search for its name in all tabs.
+    setQuery(created.name);
+    setFilterTab(null);
+    setStatus({ kind: "ok", text: `Site « ${created.name} » ajouté` });
+    return null;
+  };
+
+  const removeSite = useCallback(
+    async (s: Sector) => {
+      if (!author) {
+        setAskAuthor(true);
+        return;
+      }
+      if (!window.confirm(`Supprimer le site « ${s.name} » (ajouté par ${s.addedBy}) ?`)) return;
+      try {
+        await deleteSite(author, s.id);
+        setCustomSites((l) => l.filter((o) => o.id !== s.id));
+        setChecked((c) => {
+          const n = new Set(c);
+          n.delete(s.id);
+          return n;
+        });
+        setStatus({ kind: "ok", text: `Site « ${s.name} » supprimé` });
+      } catch (e) {
+        setStatus({ kind: "error", text: `Échec : ${e instanceof Error ? e.message : e}` });
+      }
+    },
+    [author],
+  );
+
   // Cible des boutons groupés : les cases cochées, sinon tous les résultats affichés.
   const target = checked.size ? [...checked] : rows.map((s) => s.id);
   const targetLabel = checked.size
@@ -735,6 +1214,14 @@ export function EditTable({ sectors, allSectors, onClose }: Props) {
             setShowIntro(false);
             if (!author) setAskAuthor(true);
           }}
+        />
+      )}
+      {adding && (
+        <AddSiteDialog
+          sites={knownSites}
+          massifs={massifs}
+          onCancel={() => setAdding(false)}
+          onSubmit={addSite}
         />
       )}
       {askAuthor && !showIntro && (
@@ -772,6 +1259,15 @@ export function EditTable({ sectors, allSectors, onClose }: Props) {
         aria-label="Rechercher dans tous les onglets"
         className="order-last h-10 w-full rounded-lg border border-white/15 bg-white/5 px-3 text-base placeholder:text-white/35 focus:border-sky-400 focus:outline-none md:order-none md:h-9 md:w-auto md:min-w-[12rem] md:flex-1 md:text-sm"
       />
+      <button
+        type="button"
+        onClick={() => (author ? setAdding(true) : setAskAuthor(true))}
+        title="Ajouter un site absent de la liste"
+        className="flex h-9 shrink-0 items-center gap-1 rounded-lg bg-emerald-600 px-3 text-sm font-semibold text-white transition hover:bg-emerald-500"
+      >
+        +<span className="hidden sm:inline"> Ajouter un site</span>
+        <span className="sm:hidden"> Site</span>
+      </button>
       <button
         type="button"
         onClick={() => setShowIntro(true)}
@@ -944,7 +1440,7 @@ export function EditTable({ sectors, allSectors, onClose }: Props) {
   );
   const footer = (
     <div className="shrink-0 border-t border-white/10 bg-slate-900 px-3 py-1 text-[10px] text-white/40">
-      Sites au-dessus de {MIN_ALTITUDE} m uniquement. Valeurs grises : données d'origine (camptocamp, FFME),
+      Sites au-dessus de {MIN_ALTITUDE} m uniquement ; un site manquant s'ajoute avec « + Ajouter un site ». Valeurs grises : données d'origine (camptocamp, FFME),
       modifiables. Types de sites et pays selon les filtres de la carte. Saisies partagées, rafraîchies toutes
       les 30 s.
     </div>
@@ -984,6 +1480,7 @@ export function EditTable({ sectors, allSectors, onClose }: Props) {
               top={(start + i) * CARD_H}
               onToggle={toggle}
               onSave={saveCell}
+              onDelete={removeSite}
             />
           ))}
         </div>
@@ -1042,6 +1539,7 @@ export function EditTable({ sectors, allSectors, onClose }: Props) {
                 top={(start + i) * ROW_H}
                 onToggle={toggle}
                 onSave={saveCell}
+                onDelete={removeSite}
               />
             ))}
           </div>

@@ -42,6 +42,8 @@ export interface Sector {
   styles?: string[];
   /** Hauteur maximale des voies (m). */
   heightMax?: number;
+  /** Site added by hand in the Saisie view (negative id, no camptocamp page): first name of its author. */
+  addedBy?: string;
 }
 
 export type LoadProgress = (loaded: number, total: number) => void;

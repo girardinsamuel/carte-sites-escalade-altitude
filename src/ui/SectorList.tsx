@@ -220,14 +220,20 @@ export function SectorList({
   const exportXlsx = async () => {
     setExporting(true);
     try {
-      const [{ sectorsToWorkbook }, { fetchEntries }] = await Promise.all([
+      const [{ sectorsToWorkbook }, { fetchEntries }, { fetchCustomSites }] = await Promise.all([
         import("../data/xlsx"),
         import("../data/entries"),
+        import("../data/customSites"),
       ]);
       // Saisies partagées (vue Saisie) ; export sans elles si l'API est injoignable.
       let entries = new Map<number, Entry>();
+      // Sites added by hand in the Saisie view, appended whatever the list filters.
+      let added: Sector[] = [];
       try {
-        entries = new Map((await fetchEntries()).map((e) => [e.siteId, e]));
+        [entries, added] = await Promise.all([
+          fetchEntries().then((l) => new Map(l.map((e) => [e.siteId, e]))),
+          fetchCustomSites(),
+        ]);
       } catch (e) {
         window.alert(
           `Saisies partagées indisponibles (${e instanceof Error ? e.message : e}) : ` +
@@ -235,7 +241,7 @@ export function SectorList({
         );
       }
       const date = new Date().toISOString().slice(0, 10);
-      const blob = new Blob([sectorsToWorkbook(rows, allSectors, entries) as Uint8Array<ArrayBuffer>], {
+      const blob = new Blob([sectorsToWorkbook([...rows, ...added], [...allSectors, ...added], entries) as Uint8Array<ArrayBuffer>], {
         type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       });
       downloadBlob(blob, `sites-escalade-par-massif-${date}.xlsx`);
