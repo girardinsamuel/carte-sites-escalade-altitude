@@ -96,6 +96,15 @@ DE et Prénom (auteur de la dernière modification).
   recherche / rayon, édition ligne par ligne ou par lot, sauvegarde
   automatique), puis le prénom est demandé (mémorisé dans le navigateur).
   Le bouton « ? » rouvre ces explications.
+- Bouton **« + Ajouter un site »** : formulaire pour un site absent de
+  camptocamp (nom, type, altitude > 1 500 m, position par GPS, commune ou
+  coordonnées, et en option les mêmes informations que le tableau). Commune,
+  département et massif sont proposés d'après la position ; les sites déjà
+  connus à moins de 2 km sont signalés (doublons). Le site apparaît dans le
+  tableau avec un badge « ajouté » (supprimable) et dans l'export XLSX
+  (« site ajouté par … » dans la colonne Saisi par). Stockage : table
+  `custom_sites` via `api/sites.js`, identifiants négatifs pour ne pas croiser
+  ceux de camptocamp ; ajouts et suppressions sont journalisés.
 - Sur mobile, toute la page défile d'un bloc (recherche toujours visible en
   haut), chaque site est une carte avec ses champs en deux colonnes, et le
   panneau « Modifier en lot » est replié par défaut.

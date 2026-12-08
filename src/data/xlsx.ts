@@ -196,7 +196,8 @@ const COLUMNS: {
   fill?: boolean;
   list?: string[];
 }[] = [
-  { title: "Nom du site", width: 36, value: (s) => ({ text: s.name, url: s.url }) },
+  // Sites added by hand in the Saisie view have no camptocamp page.
+  { title: "Nom du site", width: 36, value: (s) => (s.url ? { text: s.name, url: s.url } : s.name) },
   { title: "Commune", width: 22, value: (s) => s.commune },
   { title: "Altitude", width: 10, value: (s) => s.elevation },
   { title: "Nb de voies", width: 12, value: (s, e) => (e?.routes ? num(e.routes) : s.routes) },
@@ -232,8 +233,13 @@ const COLUMNS: {
   {
     title: "Saisi par",
     width: 22,
-    value: (_, e) =>
-      e ? `${e.updatedBy} (${new Date(e.updatedAt).toLocaleDateString("fr-FR")})` : undefined,
+    value: (s, e) =>
+      [
+        s.addedBy && `site ajouté par ${s.addedBy}`,
+        e && `${e.updatedBy} (${new Date(e.updatedAt).toLocaleDateString("fr-FR")})`,
+      ]
+        .filter(Boolean)
+        .join(" ; ") || undefined,
   },
 ];
 

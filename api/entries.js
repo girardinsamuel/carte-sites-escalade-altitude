@@ -5,10 +5,11 @@
 //                       → { entries: Entry[] }   lignes mises à jour
 //
 // Stockage : Postgres (Neon), variable d'environnement DATABASE_URL.
-// Les tables sont créées au premier appel. Chaque modification est aussi
+// Les tables sont créées au premier appel (api/_db.js). Les sites ajoutés à la
+// main (api/sites.js) ont un identifiant négatif. Chaque modification est aussi
 // journalisée (site_entries_history) : qui, quand, ancienne / nouvelle valeur.
 
-import pg from "pg";
+import { BadRequest, ensureSchema, getPool, sendError, validAuthor } from "./_db.js";
 
 /** Champs modifiables, nom côté appli → colonne SQL. */
 export const FIELDS = {
@@ -25,55 +26,6 @@ const LEVELS = ["Nulle", "Faible", "Moyen", "Fort"];
 const MAX_LEN = 200;
 const MAX_SITES = 20000;
 
-let pool;
-let ready;
-
-function getPool() {
-  if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL manquante");
-  pool ??= new pg.Pool({
-    connectionString: process.env.DATABASE_URL,
-    max: 3,
-    // Neon exige TLS ; la base locale de développement non.
-    ssl: /localhost|127\.0\.0\.1|host=\/|@\/|%2F/.test(process.env.DATABASE_URL)
-      ? false
-      : { rejectUnauthorized: false },
-  });
-  return pool;
-}
-
-async function ensureSchema(db) {
-  ready ??= db.query(`
-    CREATE TABLE IF NOT EXISTS site_entries (
-      site_id       BIGINT PRIMARY KEY,
-      routes        TEXT,
-      rating        TEXT,
-      classement    TEXT,
-      gestion       TEXT,
-      equipeurs     TEXT,
-      frequentation TEXT,
-      interet       TEXT,
-      updated_by    TEXT NOT NULL,
-      updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
-    );
-    CREATE TABLE IF NOT EXISTS site_entries_history (
-      id         BIGSERIAL PRIMARY KEY,
-      site_id    BIGINT NOT NULL,
-      field      TEXT NOT NULL,
-      old_value  TEXT,
-      new_value  TEXT,
-      author     TEXT NOT NULL,
-      changed_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    );
-    CREATE INDEX IF NOT EXISTS site_entries_history_site ON site_entries_history (site_id);
-  `);
-  try {
-    await ready;
-  } catch (e) {
-    ready = undefined; // réessayer au prochain appel
-    throw e;
-  }
-}
-
 const toEntry = (r) => ({
   siteId: Number(r.site_id),
   routes: r.routes,
@@ -87,14 +39,11 @@ const toEntry = (r) => ({
   updatedAt: r.updated_at,
 });
 
-class BadRequest extends Error {}
-
 /** Valide le corps d'un POST ; renvoie { author, ids, fields } normalisés. */
 export function validate(body) {
-  const author = typeof body?.author === "string" ? body.author.trim() : "";
-  if (!author || author.length > 40) throw new BadRequest("Prénom requis (40 caractères max)");
+  const author = validAuthor(body);
   const ids = Array.isArray(body?.siteIds)
-    ? [...new Set(body.siteIds.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))]
+    ? [...new Set(body.siteIds.map(Number).filter((n) => Number.isSafeInteger(n) && n !== 0))]
     : [];
   if (!ids.length) throw new BadRequest("Aucun site");
   if (ids.length > MAX_SITES) throw new BadRequest("Trop de sites");
@@ -180,9 +129,6 @@ export default async function handler(req, res) {
     res.setHeader("Allow", "GET, POST");
     return res.status(405).json({ error: "Méthode non autorisée" });
   } catch (e) {
-    if (e instanceof BadRequest || e instanceof SyntaxError)
-      return res.status(400).json({ error: e.message });
-    console.error(e);
-    return res.status(500).json({ error: "Erreur serveur" });
+    return sendError(res, e);
   }
 }
